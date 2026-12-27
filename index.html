@@ -837,12 +837,38 @@ class SupabaseAdapter {
       'Prefer': 'return=representation'
     };
   }
-  async _req(path, opts) {
+  /* تجديد الجلسة مرة واحدة عند انتهاء صلاحية التوكن، بدل ما الشاشات كلها تفشل */
+  async _refreshOnce() {
+    try {
+      const cur = (global.SupabaseAuth && global.SupabaseAuth.session()) || this.session;
+      if (!cur || !cur.refresh_token) return false;
+      const n = await global.SupabaseAuth.refresh(cur);
+      this.session = n;
+      return true;
+    } catch (e) { return false; }
+  }
+  _expiredError() {
+    try { global.SupabaseAuth.save(null); } catch (e) { }
+    try {
+      if (global.Session) global.Session.clear();
+      if (global.App && global.App._clearSession) global.App._clearSession();
+      if (global.App && global.App.renderLogin) global.App.renderLogin();
+      if (global.UI && global.UI.toast) global.UI.toast('انتهت صلاحية الجلسة — سجّل الدخول من جديد', 'warn');
+    } catch (e) { }
+    const err = new Error('انتهت صلاحية الجلسة — سجّل الدخول من جديد');
+    err.code = 'SESSION_EXPIRED';
+    return err;
+  }
+  async _req(path, opts, _retried) {
     opts = opts || {};
     const res = await fetch(this.url + '/rest/v1/' + path, {
       method: opts.method || 'GET', headers: this._headers(),
       body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined
     });
+    if (res.status === 401) {
+      if (!_retried && await this._refreshOnce()) return this._req(path, opts, true);
+      throw this._expiredError();
+    }
     if (!res.ok) {
       const t = await res.text();
       let msg = t;
@@ -852,10 +878,14 @@ class SupabaseAdapter {
     const txt = await res.text();
     return txt ? JSON.parse(txt) : null;
   }
-  async rpc(fn, params) {
+  async rpc(fn, params, _retried) {
     const res = await fetch(this.url + '/rest/v1/rpc/' + fn, {
       method: 'POST', headers: this._headers(), body: JSON.stringify(params || {})
     });
+    if (res.status === 401) {
+      if (!_retried && await this._refreshOnce()) return this.rpc(fn, params, true);
+      throw this._expiredError();
+    }
     const t = await res.text();
     if (!res.ok) {
       let msg = t;
@@ -886,11 +916,13 @@ class SupabaseAdapter {
   }
   async insert(table, row) {
     const r = await this._req(this._table(table) + '?select=*', { method: 'POST', body: this._clean(row, table) });
-    return this._out(r && r[0]);
+    if (!r || !r.length) throw new Error('مش مسموح: قاعدة البيانات رفضت الإضافة (صلاحيات الحساب)');
+    return this._out(r[0]);
   }
   async update(table, id, patch) {
     const r = await this._req(this._table(table) + '?id=eq.' + encodeURIComponent(id) + '&select=*', { method: 'PATCH', body: this._clean(patch, table) });
-    return this._out(r && r[0]);
+    if (!r || !r.length) throw new Error('مش مسموح: قاعدة البيانات رفضت التعديل (صلاحيات الحساب أو السجل غير موجود)');
+    return this._out(r[0]);
   }
   async remove(table, id) { await this._req(this._table(table) + '?id=eq.' + encodeURIComponent(id), { method: 'DELETE' }); return true; }
   async replaceAll() { throw new Error('غير مدعوم على Supabase'); }
@@ -1029,7 +1061,13 @@ const ACTIONS = [
   { key: 'approve', label: 'اعتماد / إلغاء' },
   { key: 'export', label: 'تصدير' }
 ];
-const ROLE_LABELS = { admin: 'مدير رئيسي', accountant: 'محاسب', data_entry: 'مدخل بيانات', viewer: 'مشاهد' };
+const ROLE_LABELS = { admin: 'مدير', accountant: 'محاسب', data_entry: 'مدخل بيانات', viewer: 'مشاهد' };
+// لقب «مدير رئيسي» للمالك فقط — أي حساب دوره admin غير مالك يظهر «مدير»
+function roleLabel(u) {
+  if (!u) return '';
+  if (u.role === 'admin') return u.is_owner ? 'مدير رئيسي' : 'مدير';
+  return ROLE_LABELS[u.role] || u.role;
+}
 
 function fullPerms(v) {
   const o = {};
@@ -1061,7 +1099,7 @@ const ROLE_TEMPLATES = {
     return p;
   }
 };
-global.PERM = { SECTIONS, ACTIONS, ROLE_LABELS, ROLE_TEMPLATES, fullPerms, emptyPerms };
+global.PERM = { SECTIONS, ACTIONS, ROLE_LABELS, ROLE_TEMPLATES, fullPerms, emptyPerms, roleLabel };
 
 /* ------------------------------ الجلسة ------------------------------ */
 const Session = {
@@ -1601,9 +1639,23 @@ const Svc = {
       row.amount = U.sum(items, it => it.amount);
       row.notes = row.notes || 'زكاة فطر — ' + items.length + ' صنف';
     }
-    const saved = await DB.insert('donations', row);
-    for (const it of items) {
-      await DB.insert('donation_items', Object.assign({}, it, { donation_id: saved.id, created_at: U.nowISO() }));
+    // البنود بتتحفظ الأول بمُعرّف التبرع المحدد مسبقًا، وبعدها التبرع نفسه — عشان لو
+    // حصل خطأ ما يفضلش تبرع محفوظ من غير بنوده، والبنود ما تفضلش معلّقة لو التبرع فشل.
+    const addedItems = [];
+    try {
+      for (const it of items) {
+        addedItems.push(await DB.insert('donation_items', Object.assign({}, it, { donation_id: row.id, created_at: U.nowISO() })));
+      }
+    } catch (e) {
+      for (const a of addedItems) { try { await DB.remove('donation_items', a.id); } catch (e2) { } }
+      throw new Error('تعذّر حفظ بنود التبرع — التبرع لم يُسجَّل: ' + e.message);
+    }
+    let saved;
+    try {
+      saved = await DB.insert('donations', row);
+    } catch (e) {
+      for (const a of addedItems) { try { await DB.remove('donation_items', a.id); } catch (e2) { } }
+      throw e;
     }
     await Audit.log('create', 'donations', saved.id, null, Object.assign({}, saved, { items: items.length }));
     return saved;
@@ -1671,11 +1723,18 @@ const Svc = {
         if (!isFitrFundRow(targetFund)) throw new Error('أصناف زكاة الفطر تُسجَّل على صندوق «زكاة الفطر» فقط');
       }
       const existing = (await DB.all('donation_items')).filter(x => x.donation_id === id);
-      for (const e of existing) await DB.remove('donation_items', e.id);
-      if (items.length) {
+      // الجديد بيتحفظ الأول وبعد كده القديم يتمسح: لو الإدخال فشل، البنود القديمة تفضل زي ما هي
+      const added = [];
+      try {
         for (const it of items) {
-          await DB.insert('donation_items', Object.assign({}, it, { donation_id: id, created_at: U.nowISO() }));
+          added.push(await DB.insert('donation_items', Object.assign({}, it, { donation_id: id, created_at: U.nowISO() })));
         }
+      } catch (e) {
+        for (const a of added) { try { await DB.remove('donation_items', a.id); } catch (e2) { } }
+        throw new Error('تعذّر حفظ بنود التبرع — البنود القديمة زي ما هي: ' + e.message);
+      }
+      for (const e of existing) { try { await DB.remove('donation_items', e.id); } catch (e3) { } }
+      if (items.length) {
         input = Object.assign({}, input, { amount: U.toMajor(U.sum(items, it => it.amount)).toFixed(2) });
       }
     }
@@ -5584,7 +5643,7 @@ V.users = async function (ctx) {
             ? '<span class="mono small" dir="ltr">' + esc(u.email || '—') + '</span>'
             : '<span class="mono small">' + esc(u.username) + '</span>' },
       ].concat(pwCol).concat([
-        { key: 'role', label: 'الدور', render: u => '<span class="badge ' + (u.role === 'admin' ? 'brand' : u.role === 'accountant' ? 'ok' : u.role === 'data_entry' ? 'warn' : '') + '">' + esc(PERM.ROLE_LABELS[u.role] || u.role) + '</span>' },
+        { key: 'role', label: 'الدور', render: u => '<span class="badge ' + (u.role === 'admin' ? 'brand' : u.role === 'accountant' ? 'ok' : u.role === 'data_entry' ? 'warn' : '') + '">' + esc(PERM.roleLabel(u)) + '</span>' },
         { key: 'perms', label: 'ملخص الصلاحيات', render: u => {
             if (u.role === 'admin') return '<span class="small muted">كل الصلاحيات</span>';
             const p = u.permissions || {};
@@ -5741,7 +5800,7 @@ V.account = async function (ctx) {
   const rows = [
     ['الاسم', esc(u.name || '—')],
     [isRemote ? 'البريد الإلكتروني' : 'اسم الدخول', '<span class="mono small" dir="ltr">' + esc(isRemote ? (u.email || '—') : (u.username || '—')) + '</span>'],
-    ['الدور', esc(PERM.ROLE_LABELS[u.role] || u.role)],
+    ['الدور', esc(PERM.roleLabel(u))],
     ['الحالة', u.active === false ? '<span class="badge danger">موقوف</span>' : '<span class="badge ok">نشط</span>']
   ];
   const html = pageHead('حسابي', 'بياناتك الشخصية وتغيير كلمة المرور') +
@@ -5823,6 +5882,7 @@ V.account = async function (ctx) {
 V.settings = async function (ctx) {
   const s = await Settings.load();
   const isAdmin = Session.isAdmin();
+  const isRemote = !!global.DB.remote;
   const canEdit = Session.can('settings', 'edit');
   const countKeys = ['users', 'funds', 'donations', 'fund_expenses', 'mutakifeen', 'mutakif_payments', 'itikaf_expenses', 'audit_log', 'fund_categories', 'itikaf_categories'];
   const countVals = await Promise.all(countKeys.map(k => global.DB.all(k).then(r => r.length).catch(() => 0)));
@@ -5900,8 +5960,12 @@ V.settings = async function (ctx) {
     '<div class="card" style="margin-bottom:16px"><div class="card-h">' + icon('download', 'ic-sm') + '<h3>النسخ الاحتياطي</h3></div><div class="card-b">' +
       '<p class="small muted" style="margin-top:0">تصدير كل البيانات في ملف واحد يمكن استعادته لاحقًا على نفس الجهاز أو جهاز آخر.</p>' +
       '<div class="row"><button class="btn primary" data-backup>' + icon('download', 'ic-sm') + ' تصدير نسخة احتياطية</button>' +
-      '<label class="btn" style="cursor:pointer">' + icon('refresh', 'ic-sm') + ' استعادة نسخة<input type="file" accept="application/json,.json" data-restore hidden></label></div>' +
-      '<div class="small muted" style="margin-top:10px">آخر نسخة: تُنشئها أنت عند الحاجة. يُنصح بنسخة أسبوعية.</div>' +
+      (isRemote
+        ? '<button class="btn" disabled title="غير متاح على النسخة السحابية">' + icon('refresh', 'ic-sm') + ' استعادة نسخة</button>'
+        : '<label class="btn" style="cursor:pointer">' + icon('refresh', 'ic-sm') + ' استعادة نسخة<input type="file" accept="application/json,.json" data-restore hidden></label>') + '</div>' +
+      '<div class="small muted" style="margin-top:10px">' + (isRemote
+        ? 'التصدير شغال ويحمّل كل البيانات في ملف واحد. الاستعادة على النسخة السحابية متوقفة لحد ما تتأكد طريقة آمنة لإرجاع البيانات.'
+        : 'آخر نسخة: تُنشئها أنت عند الحاجة. يُنصح بنسخة أسبوعية.') + '</div>' +
     '</div></div>' +
     '<div class="card" style="margin-bottom:16px"><div class="card-h">' + icon('reports', 'ic-sm') + '<h3>حالة النظام</h3></div><div class="card-b">' +
       '<dl class="dl">' +
@@ -5915,12 +5979,14 @@ V.settings = async function (ctx) {
       (adapterName.indexOf('محلية') >= 0 ? '<div class="alert warn" style="margin-top:12px">' + icon('alert') + '<div>البيانات الآن محفوظة في هذا المتصفح فقط. بعد ربط مشروع Supabase ستُحفظ مركزيًا وتظهر على كل الأجهزة، ويمكن استعادة نسخة الاحتياطي الحالية بعد الربط.</div></div>' : '') +
     '</div></div>' +
     '<div class="card"><div class="card-h">' + icon('filter', 'ic-sm') + '<h3>البيانات التجريبية</h3></div><div class="card-b">' +
-      '<p class="small muted" style="margin-top:0">بيانات تجريبية منفصلة تمامًا عن بياناتك الحقيقية (كل صف موسوم «تجريبي») لتجربة الشاشات والتقارير.</p>' +
+      '<p class="small muted" style="margin-top:0">' + (isRemote
+        ? 'البيانات التجريبية متاحة على النسخة المحلية فقط، ومش بتتكتب في قاعدة بيانات المسجد الحقيقية.'
+        : 'بيانات تجريبية منفصلة تمامًا عن بياناتك الحقيقية (كل صف موسوم «تجريبي») لتجربة الشاشات والتقارير.') + '</p>' +
       '<div class="row">' +
-        '<button class="btn" data-demo>' + icon('plus', 'ic-sm') + ' تحميل بيانات تجريبية</button>' +
+        (isRemote ? '' : '<button class="btn" data-demo>' + icon('plus', 'ic-sm') + ' تحميل بيانات تجريبية</button>') +
         (demoOn ? '<button class="btn danger" data-demo-clear>' + icon('trash', 'ic-sm') + ' حذف البيانات التجريبية</button>' : '') +
       '</div>' +
-      (isAdmin ? '<div class="divider"></div><div class="row" style="justify-content:space-between"><div><b style="font-size:13px;color:var(--danger)">حذف كل البيانات</b><div class="small muted">يحذف كل العمليات والمستخدمين ويعيد النظام لحالة التهيئة الأولى.</div></div>' +
+      (isAdmin && !isRemote ? '<div class="divider"></div><div class="row" style="justify-content:space-between"><div><b style="font-size:13px;color:var(--danger)">حذف كل البيانات</b><div class="small muted">يحذف كل العمليات والمستخدمين ويعيد النظام لحالة التهيئة الأولى.</div></div>' +
         '<button class="btn danger" data-reset>' + icon('trash', 'ic-sm') + ' حذف الكل</button></div>' : '') +
     '</div></div>' +
     '</div></div>';
@@ -6010,9 +6076,10 @@ V.settings = async function (ctx) {
     UI.toast('تم تصدير النسخة الاحتياطية');
   };
   const restoreInput = root.querySelector('[data-restore]');
-  restoreInput.onchange = async () => {
+  if (restoreInput) restoreInput.onchange = async () => {
     const file = restoreInput.files[0];
     if (!file) return;
+    if (global.DB.remote) { UI.toast('الاستعادة غير متاحة على النسخة السحابية', 'err'); return; }
     const text = await file.text();
     let snap;
     try { snap = JSON.parse(text); } catch (e) { UI.toast('الملف غير صالح', 'err'); return; }
@@ -6025,11 +6092,12 @@ V.settings = async function (ctx) {
       UI.toast('تمت الاستعادة'); global.App.renderShell(); rerender();
     } catch (e) { UI.toast('فشلت الاستعادة: ' + e.message, 'err'); }
   };
-  root.querySelector('[data-demo]').onclick = async () => {
+  root.querySelector('[data-demo]') && (root.querySelector('[data-demo]').onclick = async () => {
+    if (global.DB.remote) { UI.toast('البيانات التجريبية متاحة على النسخة المحلية فقط', 'err'); return; }
     const ok = await UI.confirmDialog({ title: 'تحميل بيانات تجريبية', message: 'إضافة بيانات تجريبية للتجربة (موسومة ويمكن حذفها لاحقًا)؟', yes: 'تحميل' });
     if (!ok) return;
     await global.Demo.seed(); UI.toast('تم تحميل البيانات التجريبية'); rerender();
-  };
+  });
   const dc = root.querySelector('[data-demo-clear]');
   if (dc) dc.onclick = async () => {
     const ok = await UI.confirmDialog({ title: 'حذف البيانات التجريبية', message: 'حذف كل الصفوف الموسومة «تجريبي»؟', yes: 'حذف', danger: true });
@@ -6038,6 +6106,7 @@ V.settings = async function (ctx) {
   };
   const rs = root.querySelector('[data-reset]');
   if (rs) rs.onclick = async () => {
+    if (global.DB.remote) { UI.toast('غير متاح على النسخة السحابية', 'err'); return; }
     const ok = await UI.confirmDialog({ title: 'حذف كل البيانات', message: 'سيتم حذف كل العمليات وكل المستخدمين نهائيًا.', detail: 'لا يمكن التراجع إلا من نسخة احتياطية.', yes: 'حذف نهائي', danger: true });
     if (!ok) return;
     const word = await UI.promptDialog({ title: 'تأكيد نهائي', label: 'اكتب كلمة «حذف» للتأكيد', ok: 'تنفيذ' });
@@ -6479,7 +6548,7 @@ const App = {
             '<a class="sb-link" href="#/' + r.path + '" data-nav="' + r.path + '">' + icon(r.icon) + '<span>' + esc(r.title) + '</span></a>').join('') +
         '</nav>' +
         '<div class="sb-foot"><div class="sb-user"><div class="av">' + esc((u.name || '?').slice(0, 1)) + '</div>' +
-          '<div style="min-width:0"><div class="nm">' + esc(u.name) + '</div><div class="rl">' + esc(PERM.ROLE_LABELS[u.role] || u.role) + '</div></div>' +
+          '<div style="min-width:0"><div class="nm">' + esc(u.name) + '</div><div class="rl">' + esc(PERM.roleLabel(u)) + '</div></div>' +
           '<button data-account title="حسابي وتغيير كلمة المرور">' + icon('lock', 'ic-sm') + '</button>' +
           '<button data-logout title="خروج">' + icon('logout', 'ic-sm') + '</button></div></div>' +
       '</aside>' +
