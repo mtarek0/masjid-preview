@@ -1679,6 +1679,20 @@ const Svc = {
         notes: String(l.notes || ''), position: i
       };
     });
+    // على السحابة: الرأس وبنوده بيتحفظوا مع بعض في دالة واحدة جوّه قاعدة البيانات،
+    // فلو أي سطر فشل ما يفضلش رأس جرد فاضي بدون بنود.
+    if (DB.remote) {
+      const savedRemote = await DB.adapter.rpc('app_save_cash_count', {
+        p_date: input.date || U.today(),
+        p_notes: String(input.notes || ''),
+        p_lines: rows
+      });
+      const headR = (DB.adapter._out ? DB.adapter._out(savedRemote) : savedRemote) || {};
+      await Audit.log('create', 'cash_counts', headR.id, null, {
+        code: headR.code, date: headR.date, funds: rows.length, diff: headR.total_diff
+      }, 'جرد خزنة');
+      return headR;
+    }
     const counted = rows.filter(r => r.actual_amount !== null);
     const head = {
       id: U.uid('cnt'),
@@ -6011,13 +6025,8 @@ V.settings = async function (ctx) {
     '<div>' +
     '<div class="card" style="margin-bottom:16px"><div class="card-h">' + icon('download', 'ic-sm') + '<h3>النسخ الاحتياطي</h3></div><div class="card-b">' +
       '<p class="small muted" style="margin-top:0">تصدير كل البيانات في ملف واحد يمكن استعادته لاحقًا على نفس الجهاز أو جهاز آخر.</p>' +
-      '<div class="row"><button class="btn primary" data-backup>' + icon('download', 'ic-sm') + ' تصدير نسخة احتياطية</button>' +
-      (isRemote
-        ? '<button class="btn" disabled title="غير متاح على النسخة السحابية">' + icon('refresh', 'ic-sm') + ' استعادة نسخة</button>'
-        : '<label class="btn" style="cursor:pointer">' + icon('refresh', 'ic-sm') + ' استعادة نسخة<input type="file" accept="application/json,.json" data-restore hidden></label>') + '</div>' +
-      '<div class="small muted" style="margin-top:10px">' + (isRemote
-        ? 'التصدير شغال ويحمّل كل البيانات في ملف واحد. الاستعادة على النسخة السحابية متوقفة لحد ما تتأكد طريقة آمنة لإرجاع البيانات.'
-        : 'آخر نسخة: تُنشئها أنت عند الحاجة. يُنصح بنسخة أسبوعية.') + '</div>' +
+      '<div class="row"><button class="btn primary" data-backup>' + icon('download', 'ic-sm') + ' تصدير نسخة احتياطية</button></div>' +
+      '<div class="small muted" style="margin-top:10px">النسخة بتتحفظ في ملف واحد على جهازك — للقراءة والأرشفة. يُنصح بنسخة أسبوعية.</div>' +
     '</div></div>' +
     '<div class="card" style="margin-bottom:16px"><div class="card-h">' + icon('reports', 'ic-sm') + '<h3>حالة النظام</h3></div><div class="card-b">' +
       '<dl class="dl">' +
@@ -6126,23 +6135,6 @@ V.settings = async function (ctx) {
     snap.__meta = { app: 'masjid-accounting', version: 1, exported_at: U.nowISO(), mosque: Settings.get('mosque_name') };
     U.download('masjid-backup-' + U.today() + '.json', JSON.stringify(snap, null, 2), 'application/json');
     UI.toast('تم تصدير النسخة الاحتياطية');
-  };
-  const restoreInput = root.querySelector('[data-restore]');
-  if (restoreInput) restoreInput.onchange = async () => {
-    const file = restoreInput.files[0];
-    if (!file) return;
-    if (global.DB.remote) { UI.toast('الاستعادة غير متاحة على النسخة السحابية', 'err'); return; }
-    const text = await file.text();
-    let snap;
-    try { snap = JSON.parse(text); } catch (e) { UI.toast('الملف غير صالح', 'err'); return; }
-    const ok = await UI.confirmDialog({ title: 'استعادة نسخة احتياطية', message: 'سيتم استبدال كل البيانات الحالية بمحتوى النسخة.', detail: 'الملف: ' + file.name, yes: 'استعادة', danger: true });
-    if (!ok) return;
-    try {
-      await global.DB.replaceAll(snap);
-      await Settings.load();
-      await global.Audit.log('import', 'system', null, null, { file: file.name });
-      UI.toast('تمت الاستعادة'); global.App.renderShell(); rerender();
-    } catch (e) { UI.toast('فشلت الاستعادة: ' + e.message, 'err'); }
   };
   root.querySelector('[data-demo]') && (root.querySelector('[data-demo]').onclick = async () => {
     if (global.DB.remote) { UI.toast('البيانات التجريبية متاحة على النسخة المحلية فقط', 'err'); return; }
