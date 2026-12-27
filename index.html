@@ -704,6 +704,8 @@ const U = {
     return Math.round(parseFloat(s) * 100);
   },
   toMajor(minor) { return (Number(minor || 0) / 100); },
+  // رقم للتصدير (Excel) — قيم رقمية قابلة للجمع، مش نص
+  money2(minor) { return Math.round(Number(minor || 0)) / 100; },
   fmtMoney(minor, withCur) {
     const n = U.toMajor(minor);
     const s = n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -3194,7 +3196,7 @@ V.donations = async function (ctx) {
   root.querySelector('[data-print]').onclick = () => window.print();
   if (canExport) {
     const expCols = [{ label: 'رقم العملية' }, { label: 'التاريخ' }, { label: 'اسم المتبرع' }, { label: 'الصندوق' }, { label: 'المبلغ' }, { label: 'ملاحظات' }, { label: 'المستخدم' }, { label: 'الحالة' }];
-    const expRows = rows.map(r => [r.code, U.fmtDate(r.date), r.donor, (fundMap.get(r.fund_id) || {}).name || '', U.toMajor(r.amount).toFixed(2), r.notes || '', r.created_by_name || '', r.status === 'void' ? 'ملغاة' : 'مسجلة']);
+    const expRows = rows.map(r => [r.code, U.fmtDate(r.date), r.donor, (fundMap.get(r.fund_id) || {}).name || '', U.money2(r.amount), r.notes || '', r.created_by_name || '', r.status === 'void' ? 'ملغاة' : 'مسجلة']);
     root.querySelector('[data-excel]').onclick = () => exportExcel('donations-' + U.today() + '.xls', 'سجل التبرعات', 'الفترة: ' + periodLabel(donState) + ' — الإجمالي: ' + U.fmtMoney(total), expCols, expRows);
     root.querySelector('[data-csv]').onclick = () => exportCSV('donations-' + U.today() + '.csv', expCols, expRows);
   }
@@ -3474,7 +3476,7 @@ V.funds = async function (ctx) {
   if (canExport) {
     root.querySelector('[data-excel]').onclick = () => {
       const cols = [{ label: 'الصندوق' }, { label: 'الوصف' }, { label: 'الحالة' }, { label: 'عدد التبرعات' }, { label: 'إجمالي التبرعات' }, { label: 'إجمالي المصروفات' }, { label: 'الرصيد' }];
-      const rows = list.map(b => [b.fund.name, b.fund.description || '', b.fund.archived ? 'مؤرشف' : b.fund.active ? 'نشط' : 'موقوف', b.donationCount, U.toMajor(b.totalDonations).toFixed(2), U.toMajor(b.totalExpenses).toFixed(2), U.toMajor(b.balance).toFixed(2)]);
+      const rows = list.map(b => [b.fund.name, b.fund.description || '', b.fund.archived ? 'مؤرشف' : b.fund.active ? 'نشط' : 'موقوف', b.donationCount, U.money2(b.totalDonations), U.money2(b.totalExpenses), U.money2(b.balance)]);
       exportExcel('funds-' + U.today() + '.xls', 'أرصدة الصناديق', 'تاريخ التقرير: ' + U.fmtDate(U.today()), cols, rows);
     };
   }
@@ -3834,7 +3836,7 @@ V.fundDetail = async function (ctx) {
   root.querySelector('[data-print]').onclick = () => window.print();
   if (canExport) root.querySelector('[data-excel]').onclick = () => {
     const colsX = [{ label: 'رقم العملية' }, { label: 'التاريخ' }, { label: 'النوع' }, { label: 'البيان/المتبرع' }, { label: 'التصنيف' }, { label: 'المبلغ' }];
-    const rowsX = ops.map(o => [o.code, U.fmtDate(o.date), o.type, o.party, o.category || '', U.toMajor(o.amount).toFixed(2)]);
+    const rowsX = ops.map(o => [o.code, U.fmtDate(o.date), o.type, o.party, o.category || '', U.money2(o.amount)]);
     exportExcel('fund-' + fund.name + '-' + U.today() + '.xls', 'تقرير صندوق: ' + fund.name, 'الفترة: ' + periodLabel(st) + ' — الرصيد: ' + U.fmtMoney(allDon - allExp), colsX, rowsX);
   };
 };
@@ -4138,8 +4140,8 @@ function exportItikaf(data, done) {
   const all = Q.itikafSummary(data, '', '');
   const cols = [{ label: 'النوع' }, { label: 'رقم العملية' }, { label: 'التاريخ' }, { label: 'البيان / المعتكف' }, { label: 'التصنيف' }, { label: 'المبلغ' }];
   const rows = [];
-  Q.posted(data.payments).forEach(p => rows.push(['اشتراك معتكف', p.code, U.fmtDate(p.date), p.mutakif_name, '', U.toMajor(p.amount).toFixed(2)]));
-  Q.posted(data.itikafExpenses).forEach(e => rows.push(['مصروف اعتكاف', e.code, U.fmtDate(e.date), e.description, e.category_name || '', U.toMajor(e.amount).toFixed(2)]));
+  Q.posted(data.payments).forEach(p => rows.push(['اشتراك معتكف', p.code, U.fmtDate(p.date), p.mutakif_name, '', U.money2(p.amount)]));
+  Q.posted(data.itikafExpenses).forEach(e => rows.push(['مصروف اعتكاف', e.code, U.fmtDate(e.date), e.description, e.category_name || '', U.money2(e.amount)]));
   global.exportExcel('itikaf-' + U.today() + '.xls', 'حساب الاعتكاف — كل الحركات',
     'الاشتراكات: ' + U.fmtMoney(all.totalPayments) + ' — المصروفات: ' + U.fmtMoney(all.totalExpenses) + ' — الصافي: ' + U.fmtMoney(all.net), cols, rows);
 }
@@ -5603,7 +5605,7 @@ function currentRows(data) {
     return {
       title: 'تقرير زكاة الفطر — الأصناف',
       cols: [{ label: 'الصنف' }, { label: 'عدد البنود' }, { label: 'عدد الأفراد' }, { label: 'الإجمالي' }],
-      rows: Object.values(byType).sort((a, b) => b.amount - a.amount).map(t => [t.name, t.lines, t.people, U.toMajor(t.amount).toFixed(2)])
+      rows: Object.values(byType).sort((a, b) => b.amount - a.amount).map(t => [t.name, t.lines, t.people, U.money2(t.amount)])
     };
   }
   if (R.tab === 'funds') {
@@ -5611,7 +5613,7 @@ function currentRows(data) {
     return {
       title: 'تقرير الصناديق',
       cols: [{ label: 'الصندوق' }, { label: 'الحالة' }, { label: 'عدد التبرعات' }, { label: 'إجمالي التبرعات' }, { label: 'إجمالي المصروفات' }, { label: 'الرصيد' }],
-      rows: balances.map(b => [b.fund.name, b.fund.archived ? 'مؤرشف' : b.fund.active ? 'نشط' : 'موقوف', b.donationCount, U.toMajor(b.totalDonations).toFixed(2), U.toMajor(b.totalExpenses).toFixed(2), U.toMajor(b.balance).toFixed(2)])
+      rows: balances.map(b => [b.fund.name, b.fund.archived ? 'مؤرشف' : b.fund.active ? 'نشط' : 'موقوف', b.donationCount, U.money2(b.totalDonations), U.money2(b.totalExpenses), U.money2(b.balance)])
     };
   }
   if (R.tab === 'itikaf') {
@@ -5619,7 +5621,7 @@ function currentRows(data) {
     return {
       title: 'تقرير الاعتكاف — لكل معتكف',
       cols: [{ label: 'الرقم التعريفي' }, { label: 'الاسم' }, { label: 'عدد الدفعات' }, { label: 'إجمالي المدفوع' }],
-      rows: totals.map(t => [t.mutakif.code, t.mutakif.name, t.count, U.toMajor(t.total).toFixed(2)])
+      rows: totals.map(t => [t.mutakif.code, t.mutakif.name, t.count, U.money2(t.total)])
     };
   }
   const f = Q.fundsSummary(data, R.from, R.to), i = Q.itikafSummary(data, R.from, R.to);
@@ -5627,9 +5629,9 @@ function currentRows(data) {
     title: 'التقرير المالي العام',
     cols: [{ label: 'البيان' }, { label: 'حساب الصناديق' }, { label: 'حساب الاعتكاف' }],
     rows: [
-      ['الإيرادات', U.toMajor(f.totalDonations).toFixed(2), U.toMajor(i.totalPayments).toFixed(2)],
-      ['المصروفات', U.toMajor(f.totalExpenses).toFixed(2), U.toMajor(i.totalExpenses).toFixed(2)],
-      ['الرصيد', U.toMajor(f.balance).toFixed(2), U.toMajor(i.net).toFixed(2)]
+      ['الإيرادات', U.money2(f.totalDonations), U.money2(i.totalPayments)],
+      ['المصروفات', U.money2(f.totalExpenses), U.money2(i.totalExpenses)],
+      ['الرصيد', U.money2(f.balance), U.money2(i.net)]
     ]
   };
 }
