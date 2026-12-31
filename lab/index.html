@@ -704,6 +704,8 @@ const U = {
     return Math.round(parseFloat(s) * 100);
   },
   toMajor(minor) { return (Number(minor || 0) / 100); },
+  // رقم للتصدير (Excel) — قيم رقمية قابلة للجمع، مش نص
+  money2(minor) { return Math.round(Number(minor || 0)) / 100; },
   fmtMoney(minor, withCur) {
     const n = U.toMajor(minor);
     const s = n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -986,11 +988,25 @@ const SupabaseAuth = {
       headers: { 'apikey': this.cfg.anonKey, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         email: String(email || '').trim(),
-        redirect_to: global.location.origin + global.location.pathname
+        redirect_to: this.redirectTo()
       })
     });
+    if (res.status === 429) throw new Error('طلبات كثيرة — انتظر دقيقة ثم أعد المحاولة');
     if (res.status >= 500) throw new Error('تعذر إرسال رابط الاسترجاع الآن — جرّب بعد قليل');
     return true;
+  },
+  /* عنوان الصفحة نفسه بصيغة موحّدة (ينتهي بـ /) — لازم يكون مضافًا في Redirect URLs في Supabase */
+  redirectTo() {
+    try {
+      const base = global.location.origin + global.location.pathname.replace(/[^/]*$/, '');
+      return base.replace(/\/?$/, '/');
+    } catch (e) { return global.location.origin + '/'; }
+  },
+  /* تبادل token_hash (روابط البريد الجديدة) بجلسة قابلة لاستخدامها في تعيين كلمة المرور */
+  async verifyRecovery(tokenHash) {
+    const d = await this._post('verify', { type: 'recovery', token_hash: String(tokenHash || '') });
+    if (!d || !d.access_token) throw new Error('الرابط منتهي أو غير صالح — اطلب رابطًا جديدًا');
+    return d;
   },
   async setPasswordWithToken(accessToken, newPassword) {
     const res = await fetch(this.cfg.url.replace(/\/$/, '') + '/auth/v1/user', {
@@ -1677,6 +1693,20 @@ const Svc = {
         notes: String(l.notes || ''), position: i
       };
     });
+    // على السحابة: الرأس وبنوده بيتحفظوا مع بعض في دالة واحدة جوّه قاعدة البيانات،
+    // فلو أي سطر فشل ما يفضلش رأس جرد فاضي بدون بنود.
+    if (DB.remote) {
+      const savedRemote = await DB.adapter.rpc('app_save_cash_count', {
+        p_date: input.date || U.today(),
+        p_notes: String(input.notes || ''),
+        p_lines: rows
+      });
+      const headR = (DB.adapter._out ? DB.adapter._out(savedRemote) : savedRemote) || {};
+      await Audit.log('create', 'cash_counts', headR.id, null, {
+        code: headR.code, date: headR.date, funds: rows.length, diff: headR.total_diff
+      }, 'جرد خزنة');
+      return headR;
+    }
     const counted = rows.filter(r => r.actual_amount !== null);
     const head = {
       id: U.uid('cnt'),
@@ -2247,6 +2277,7 @@ const ICONS = {
   trash: '<path d="M4 7h16"/><path d="M9 7V5h6v2"/><path d="M6 7l1 13h10l1-13"/><path d="M10 11v5M14 11v5"/>',
   archive: '<rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8"/><path d="M10 12h4"/>',
   print: '<path d="M7 8V4h10v4"/><rect x="4" y="8" width="16" height="8" rx="2"/><path d="M7 16h10v4H7z"/>',
+  whatsapp: '<path d="M12 21a9 9 0 1 1 7.4-3.9L21 21l-3.9-1.6A9 9 0 0 1 12 21z"/><path d="M8.5 9.2c0 3 2.3 5.3 5.3 5.3"/><path d="M9.2 9.2h.9l.7 1.7-.8.7a4.2 4.2 0 0 0 2.2 2.2l.7-.8 1.7.7v.9"/>',
   download: '<path d="M12 4v11"/><path d="M8 11l4 4 4-4"/><path d="M5 19h14"/>',
   search: '<circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/>',
   filter: '<path d="M4 6h16l-6 7v6l-4-2v-4z"/>',
@@ -3193,7 +3224,7 @@ V.donations = async function (ctx) {
   root.querySelector('[data-print]').onclick = () => window.print();
   if (canExport) {
     const expCols = [{ label: 'رقم العملية' }, { label: 'التاريخ' }, { label: 'اسم المتبرع' }, { label: 'الصندوق' }, { label: 'المبلغ' }, { label: 'ملاحظات' }, { label: 'المستخدم' }, { label: 'الحالة' }];
-    const expRows = rows.map(r => [r.code, U.fmtDate(r.date), r.donor, (fundMap.get(r.fund_id) || {}).name || '', U.toMajor(r.amount).toFixed(2), r.notes || '', r.created_by_name || '', r.status === 'void' ? 'ملغاة' : 'مسجلة']);
+    const expRows = rows.map(r => [r.code, U.fmtDate(r.date), r.donor, (fundMap.get(r.fund_id) || {}).name || '', U.money2(r.amount), r.notes || '', r.created_by_name || '', r.status === 'void' ? 'ملغاة' : 'مسجلة']);
     root.querySelector('[data-excel]').onclick = () => exportExcel('donations-' + U.today() + '.xls', 'سجل التبرعات', 'الفترة: ' + periodLabel(donState) + ' — الإجمالي: ' + U.fmtMoney(total), expCols, expRows);
     root.querySelector('[data-csv]').onclick = () => exportCSV('donations-' + U.today() + '.csv', expCols, expRows);
   }
@@ -3473,7 +3504,7 @@ V.funds = async function (ctx) {
   if (canExport) {
     root.querySelector('[data-excel]').onclick = () => {
       const cols = [{ label: 'الصندوق' }, { label: 'الوصف' }, { label: 'الحالة' }, { label: 'عدد التبرعات' }, { label: 'إجمالي التبرعات' }, { label: 'إجمالي المصروفات' }, { label: 'الرصيد' }];
-      const rows = list.map(b => [b.fund.name, b.fund.description || '', b.fund.archived ? 'مؤرشف' : b.fund.active ? 'نشط' : 'موقوف', b.donationCount, U.toMajor(b.totalDonations).toFixed(2), U.toMajor(b.totalExpenses).toFixed(2), U.toMajor(b.balance).toFixed(2)]);
+      const rows = list.map(b => [b.fund.name, b.fund.description || '', b.fund.archived ? 'مؤرشف' : b.fund.active ? 'نشط' : 'موقوف', b.donationCount, U.money2(b.totalDonations), U.money2(b.totalExpenses), U.money2(b.balance)]);
       exportExcel('funds-' + U.today() + '.xls', 'أرصدة الصناديق', 'تاريخ التقرير: ' + U.fmtDate(U.today()), cols, rows);
     };
   }
@@ -3833,7 +3864,7 @@ V.fundDetail = async function (ctx) {
   root.querySelector('[data-print]').onclick = () => window.print();
   if (canExport) root.querySelector('[data-excel]').onclick = () => {
     const colsX = [{ label: 'رقم العملية' }, { label: 'التاريخ' }, { label: 'النوع' }, { label: 'البيان/المتبرع' }, { label: 'التصنيف' }, { label: 'المبلغ' }];
-    const rowsX = ops.map(o => [o.code, U.fmtDate(o.date), o.type, o.party, o.category || '', U.toMajor(o.amount).toFixed(2)]);
+    const rowsX = ops.map(o => [o.code, U.fmtDate(o.date), o.type, o.party, o.category || '', U.money2(o.amount)]);
     exportExcel('fund-' + fund.name + '-' + U.today() + '.xls', 'تقرير صندوق: ' + fund.name, 'الفترة: ' + periodLabel(st) + ' — الرصيد: ' + U.fmtMoney(allDon - allExp), colsX, rowsX);
   };
 };
@@ -4137,8 +4168,8 @@ function exportItikaf(data, done) {
   const all = Q.itikafSummary(data, '', '');
   const cols = [{ label: 'النوع' }, { label: 'رقم العملية' }, { label: 'التاريخ' }, { label: 'البيان / المعتكف' }, { label: 'التصنيف' }, { label: 'المبلغ' }];
   const rows = [];
-  Q.posted(data.payments).forEach(p => rows.push(['اشتراك معتكف', p.code, U.fmtDate(p.date), p.mutakif_name, '', U.toMajor(p.amount).toFixed(2)]));
-  Q.posted(data.itikafExpenses).forEach(e => rows.push(['مصروف اعتكاف', e.code, U.fmtDate(e.date), e.description, e.category_name || '', U.toMajor(e.amount).toFixed(2)]));
+  Q.posted(data.payments).forEach(p => rows.push(['اشتراك معتكف', p.code, U.fmtDate(p.date), p.mutakif_name, '', U.money2(p.amount)]));
+  Q.posted(data.itikafExpenses).forEach(e => rows.push(['مصروف اعتكاف', e.code, U.fmtDate(e.date), e.description, e.category_name || '', U.money2(e.amount)]));
   global.exportExcel('itikaf-' + U.today() + '.xls', 'حساب الاعتكاف — كل الحركات',
     'الاشتراكات: ' + U.fmtMoney(all.totalPayments) + ' — المصروفات: ' + U.fmtMoney(all.totalExpenses) + ' — الصافي: ' + U.fmtMoney(all.net), cols, rows);
 }
@@ -5129,6 +5160,7 @@ function buildSheets(data, extras) {
 
 V.backup = async function (ctx) {
   const data = await DB.exportAll();
+  const isOwner = !!(Session.user && Session.user.is_owner);
   const counts = Object.keys(data).map(k => ({ table: k, n: (data[k] || []).length })).filter(x => x.n >= 0);
   const lastAudit = (data.audit_log || []).length;
 
@@ -5144,7 +5176,14 @@ V.backup = async function (ctx) {
         ],
         rows: counts, emptyText: 'مفيش بيانات'
       }) + '</div>' +
-    '<div class="small muted" style="margin-top:10px">سجل النشاطات بيتم تصدير آخر ' + U.fmtInt(Math.min(lastAudit, 5000)) + ' سجل.</div>';
+    '<div class="small muted" style="margin-top:10px">سجل النشاطات بيتم تصدير آخر ' + U.fmtInt(Math.min(lastAudit, 5000)) + ' سجل.</div>' +
+    (isOwner ? (
+      '<div class="card" style="margin-top:16px"><div class="card-h">' + icon('refresh', 'ic-sm') + '<h3>استعادة نسخة احتياطية (JSON)</h3><span class="hint" style="margin-inline-start:auto">للمدير الرئيسي فقط</span></div><div class="card-b">' +
+        '<div class="alert warn">' + icon('alert') + '<div><b>الاستعادة تستبدل البيانات الحالية بالكامل.</b> قبل التنفيذ بينزل ملف نسخة من الوضع الحالي تلقائيًا، ولازم تأكد بكلمة «استعادة». متاح للمدير الرئيسي فقط، وكل عملية تتسجل في سجل النشاطات.</div></div>' +
+        '<div class="row" style="margin-top:12px"><input type="file" id="rs-file" accept=".json,application/json" style="flex:1"></div>' +
+        '<div id="rs-report" style="margin-top:12px"></div>' +
+      '</div></div>'
+    ) : '');
   ctx.set(html);
   const btn = ctx.root.querySelector('[data-backup]');
   btn.onclick = () => {
@@ -5154,7 +5193,171 @@ V.backup = async function (ctx) {
       UI.toast('تم تنزيل النسخة الاحتياطية (' + sheets.length + ' ورقة)');
     } catch (e) { UI.toast('تعذّر إنشاء الملف: ' + e.message, 'err'); }
   };
+
+  /* ----------------------------- الاستعادة ----------------------------- */
+  const fileEl = ctx.root.querySelector('#rs-file');
+  const reportEl = ctx.root.querySelector('#rs-report');
+  let pending = null;
+  if (fileEl && reportEl) {
+    fileEl.onchange = async () => {
+      pending = null;
+      const f = fileEl.files && fileEl.files[0];
+      if (!f) return;
+      reportEl.innerHTML = '<div class="small muted">جارٍ فحص الملف…</div>';
+      let obj = null;
+      try { obj = JSON.parse(await readFileText(f)); }
+      catch (e) { reportEl.innerHTML = '<div class="alert err">' + icon('alert') + '<div>الملف تالف أو ليس JSON صالحًا.</div></div>'; return; }
+      const res = validateBackup(obj);
+      if (!res.ok) {
+        reportEl.innerHTML = '<div class="alert err">' + icon('alert') + '<div><b>الملف غير صالح للاستعادة:</b><ul style="margin:6px 18px 0;padding:0">' +
+          res.errors.map(e => '<li>' + esc(e) + '</li>').join('') + '</ul></div></div>';
+        return;
+      }
+      pending = obj;
+      const rows = RESTORE_TABLES.map(t => ({
+        table: t, n: res.counts[t] || 0, cur: (data[t] || []).length
+      })).filter(x => x.n || x.cur);
+      reportEl.innerHTML = '<div class="alert ok">' + icon('check') + '<div><b>الملف سليم ومتوافق.</b> راجع الملخص قبل التنفيذ:</div></div>' +
+        UI.table({
+          columns: [
+            { key: 'table', label: 'الجدول', render: r => '<b>' + esc(TABLE_LABEL[r.table] || r.table) + '</b>' },
+            { key: 'n', label: 'في الملف', cls: 'num', render: r => U.fmtInt(r.n) },
+            { key: 'cur', label: 'الحالي', cls: 'num', render: r => U.fmtInt(r.cur) }
+          ],
+          rows: rows, emptyText: 'مفيش بيانات'
+        }) +
+        '<div class="small muted" style="margin-top:8px">إجمالي التبرعات في الملف: ' + U.fmtInt(Math.round(res.totals.donations / 100)) + ' جنيه — مصروفات الصناديق: ' + U.fmtInt(Math.round(res.totals.fundExpenses / 100)) + ' جنيه</div>' +
+        (res.warnings.length ? '<div class="small muted" style="margin-top:6px">' + res.warnings.map(w => esc(w)).join('<br>') + '</div>' : '') +
+        '<div class="row" style="margin-top:12px"><button class="btn danger" data-do-restore>' + icon('refresh', 'ic-sm') + ' بدء الاستعادة</button></div>';
+      const go = reportEl.querySelector('[data-do-restore]');
+      go.onclick = async () => {
+        go.disabled = true;
+        try {
+          const word = await UI.promptDialog({ title: 'تأكيد الاستعادة', label: 'اكتب كلمة «استعادة» للتأكيد', ok: 'تنفيذ الاستعادة', required: true });
+          if (word !== 'استعادة') { UI.toast('تم إلغاء الاستعادة', 'warn'); go.disabled = false; return; }
+          if (!(Session.user && Session.user.is_owner)) throw new Error('الاستعادة للمدير الرئيسي فقط');
+          UI.toast('جارٍ حفظ نسخة من الوضع الحالي قبل الاستعادة…');
+          const safety = await DB.exportAll();
+          safety.__meta = { app: BACKUP_APP, version: BACKUP_VERSION, exported_at: U.nowISO(), mosque: Settings.get('mosque_name'), kind: 'pre-restore' };
+          U.download('masjid-before-restore-' + U.today() + '-' + Date.now() + '.json', JSON.stringify(safety, null, 2), 'application/json');
+          const payload = restorePayload(pending);
+          if (DB.remote) {
+            await DB.adapter.rpc('app_restore_backup', { p_payload: payload });
+          } else {
+            await DB.replaceAll(payload);
+            await global.Audit.log('import', 'system', null, null, { source: 'json', tables: Object.keys(payload).length }, 'استعادة نسخة احتياطية');
+          }
+          UI.toast('تمت الاستعادة بنجاح — جارٍ إعادة التحميل');
+          setTimeout(() => { try { global.App.boot(); } catch (e) { global.location.reload(); } }, 900);
+        } catch (e) {
+          UI.toast('تعذّرت الاستعادة: ' + e.message, 'err');
+          go.disabled = false;
+        }
+      };
+    };
+  }
 };
+
+/* =========================================================================
+   استعادة نسخة احتياطية من ملف JSON
+   - التحقق من البنية والتوافق قبل أي تعديل
+   - ملخص واضح + تأكيد صريح من المدير الرئيسي
+   - نسخة أمان تلقائية من الوضع الحالي قبل التنفيذ
+   ========================================================================= */
+const BACKUP_VERSION = 1;
+const BACKUP_APP = 'masjid-accounting';
+/* الجداول الأساسية اللي لازم تكون في أي ملف نسخة صالحة */
+const RESTORE_TABLES = ['users', 'settings_kv', 'funds', 'fund_categories', 'donations', 'donation_items',
+  'donation_item_types', 'fund_expenses', 'itikaf_categories', 'itikaf_expenses', 'mutakifeen',
+  'mutakif_payments', 'cash_counts', 'cash_count_lines'];
+/* العلاقات اللي لازم تتحقق قبل الاستعادة */
+const RESTORE_FKS = [
+  ['donations', 'fund_id', 'funds'],
+  ['donation_items', 'donation_id', 'donations'],
+  ['donation_items', 'item_type_id', 'donation_item_types'],
+  ['fund_expenses', 'fund_id', 'funds'],
+  ['fund_expenses', 'category_id', 'fund_categories'],
+  ['itikaf_expenses', 'category_id', 'itikaf_categories'],
+  ['mutakif_payments', 'mutakif_id', 'mutakifeen'],
+  ['cash_count_lines', 'count_id', 'cash_counts'],
+  ['cash_count_lines', 'fund_id', 'funds']
+];
+const MONEY_FIELDS = { donations: ['amount'], fund_expenses: ['amount'], mutakif_payments: ['amount'],
+  itikaf_expenses: ['amount'], donation_items: ['amount'], cash_counts: [], cash_count_lines: ['book_amount', 'actual_amount'] };
+
+/* التحقق الكامل — دالة نقية ترجع ملخص أو أخطاء بدون أي تعديل في البيانات */
+function validateBackup(obj) {
+  const errors = [], warnings = [], counts = {}, totals = {};
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    return { ok: false, errors: ['الملف ليس نسخة احتياطية صالحة (JSON غير متوقع).'], warnings, counts, totals };
+  }
+  const meta = obj.__meta || null;
+  if (!meta || meta.app !== BACKUP_APP) {
+    errors.push('الملف مش من نظام حسابات المسجد (علامة النظام غير موجودة).');
+  } else {
+    const v = Number(meta.version);
+    if (!isFinite(v) || v < 1) errors.push('رقم إصدار الملف غير مقروء.');
+    else if (v > BACKUP_VERSION) errors.push('الملف من إصدار أحدث (' + v + ') من إصدار النظام الحالي (' + BACKUP_VERSION + ').');
+  }
+  RESTORE_TABLES.forEach(t => {
+    const rows = obj[t];
+    if (!Array.isArray(rows)) { errors.push('الجدول «' + (TABLE_LABEL[t] || t) + '» غير موجود في الملف أو ليس قائمة.'); return; }
+    counts[t] = rows.length;
+    const seen = Object.create(null);
+    rows.forEach((r, i) => {
+      if (!r || typeof r !== 'object' || Array.isArray(r)) { errors.push('صف غير صالح في «' + (TABLE_LABEL[t] || t) + '» رقم ' + (i + 1)); return; }
+      if (!r.id || typeof r.id !== 'string') errors.push('صف بدون معرّف في «' + (TABLE_LABEL[t] || t) + '» رقم ' + (i + 1));
+      else if (seen[r.id]) errors.push('معرّف مكرر في «' + (TABLE_LABEL[t] || t) + '»: ' + r.id);
+      else seen[r.id] = true;
+      (MONEY_FIELDS[t] || []).forEach(f => {
+        if (r[f] !== undefined && r[f] !== null && typeof r[f] !== 'number') {
+          errors.push('قيمة غير رقمية في «' + (TABLE_LABEL[t] || t) + '» الحقل ' + f);
+        }
+      });
+    });
+  });
+  if (errors.length) return { ok: false, errors: errors.slice(0, 25), warnings, counts, totals };
+  /* العلاقات */
+  const ids = {};
+  RESTORE_TABLES.forEach(t => { ids[t] = new Set((obj[t] || []).map(r => r.id)); });
+  RESTORE_FKS.forEach(([t, col, ref]) => {
+    (obj[t] || []).forEach(r => {
+      const v = r[col];
+      if (v === null || v === undefined || v === '') return;
+      if (!ids[ref].has(v)) errors.push('مرجع مفقود: «' + (TABLE_LABEL[t] || t) + '» يشير إلى ' + (TABLE_LABEL[ref] || ref) + ' غير موجود (' + v + ')');
+    });
+  });
+  /* لازم يوجد مدير رئيسي واحد على الأقل وإلا النظام هيتقفل */
+  const owners = (obj.users || []).filter(u => u && u.is_owner && u.active !== false);
+  if (!owners.length) errors.push('الملف لا يحتوي على مدير رئيسي نشط — الاستعادة هتقفل النظام.');
+  /* الإجماليات للملخص */
+  totals.donations = U.sum(obj.donations || [], d => Number(d.amount) || 0);
+  totals.fundExpenses = U.sum(obj.fund_expenses || [], d => Number(d.amount) || 0);
+  totals.itikafPayments = U.sum(obj.mutakif_payments || [], d => Number(d.amount) || 0);
+  totals.itikafExpenses = U.sum(obj.itikaf_expenses || [], d => Number(d.amount) || 0);
+  if (!obj.audit_log) warnings.push('سجل النشاطات غير موجود في الملف — الاستعادة هتسيب سجل النشاطات الحالي زي ما هو.');
+  if (meta && meta.exported_at) warnings.push('تاريخ تصدير الملف: ' + String(meta.exported_at).replace('T', ' ').slice(0, 16));
+  return { ok: errors.length === 0, errors: errors.slice(0, 25), warnings, counts, totals };
+}
+
+/* تنقية الحمولة: الجداول المعروفة فقط، وبدون الجداول الداخلية */
+function restorePayload(obj) {
+  const out = {};
+  RESTORE_TABLES.forEach(t => { out[t] = (obj[t] || []).map(r => Object.assign({}, r)); });
+  if (Array.isArray(obj.audit_log)) out.audit_log = obj.audit_log.map(r => Object.assign({}, r));
+  return out;
+}
+
+function readFileText(file) {
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onload = () => resolve(String(fr.result || ''));
+    fr.onerror = () => reject(new Error('تعذّر قراءة الملف'));
+    fr.readAsText(file);
+  });
+}
+
+global.BackupValidate = validateBackup;
 
 global.buildBackupSheets = buildSheets;
 })(window);
@@ -5188,6 +5391,48 @@ function signBlock() {
   return '<div class="rp-sign"><div>المحاسب</div><div>مراجع الحسابات</div><div>رئيس اللجنة</div></div>';
 }
 
+/* ---------- ملخص التقرير لنص واتساب ---------- */
+function waSummary(data, period) {
+  const nm = Settings.get('mosque_name') || 'المسجد';
+  const f = Q.fundsSummary(data, R.from, R.to);
+  const i = Q.itikafSummary(data, R.from, R.to);
+  const m = v => U.fmtMoney(v);
+  const L = ['*' + nm + '* — تقرير مالي', 'الفترة: ' + period];
+  if (R.tab === 'itikaf') {
+    L.push('');
+    L.push('*حساب الاعتكاف*');
+    L.push('الاشتراكات: ' + m(i.totalPayments) + ' (' + U.fmtInt(i.paymentCount) + ' دفعة)');
+    L.push('المصروفات: ' + m(i.totalExpenses) + ' (' + U.fmtInt(i.expenseCount) + ' عملية)');
+    L.push('الصافي: ' + m(i.net));
+    L.push('عدد المعتكفين: ' + U.fmtInt(i.mutakifeenCount));
+  } else if (R.tab === 'fitr') {
+    const donMap = new Map(Q.posted(data.donations).filter(d => Q.inRange(d, R.from, R.to)).map(d => [d.id, d]));
+    const lines = (data.donationItems || []).filter(it => donMap.has(it.donation_id));
+    const total = U.sum(lines, l => l.amount);
+    const people = U.sum(lines, l => l.people_count || 0);
+    L.push('');
+    L.push('*زكاة الفطر — تفصيل الأصناف*');
+    L.push('إجمالي الأصناف: ' + m(total));
+    L.push('عدد الأصناف: ' + U.fmtInt(lines.length) + ' — عدد الأفراد: ' + U.fmtInt(people));
+  } else {
+    L.push('');
+    L.push('*حساب الصناديق*');
+    L.push('الإيرادات: ' + m(f.totalDonations) + ' (' + U.fmtInt(f.donationCount) + ' تبرع)');
+    L.push('المصروفات: ' + m(f.totalExpenses) + ' (' + U.fmtInt(f.expenseCount) + ' عملية)');
+    L.push('الرصيد خلال الفترة: ' + m(f.balance));
+    if (R.tab === 'general') {
+      L.push('');
+      L.push('*حساب الاعتكاف*');
+      L.push('الاشتراكات: ' + m(i.totalPayments) + ' (' + U.fmtInt(i.paymentCount) + ' دفعة)');
+      L.push('المصروفات: ' + m(i.totalExpenses) + ' (' + U.fmtInt(i.expenseCount) + ' عملية)');
+      L.push('الصافي: ' + m(i.net));
+    }
+  }
+  L.push('');
+  L.push('_من نظام حسابات المسجد_');
+  return L.join('\n');
+}
+
 V.reports = async function (ctx) {
   if (ctx.query.tab) R.tab = ctx.query.tab;
   const data = await Q.loadCore();
@@ -5197,6 +5442,7 @@ V.reports = async function (ctx) {
 
   const head = pageHead('تجميع الحسابات والتقارير', 'مركز المراجعة المالية — تقارير مستقلة لكل حساب',
     (canExport ? '<button class="btn" data-excel>' + icon('download', 'ic-sm') + ' Excel</button><button class="btn" data-csv>' + icon('download', 'ic-sm') + ' CSV</button>' : '') +
+    '<button class="btn" data-wa>' + icon('whatsapp', 'ic-sm') + ' إرسال واتساب</button>' +
     '<button class="btn primary" data-print>' + icon('print', 'ic-sm') + ' طباعة / PDF</button>', 'reports');
 
   const tabs = '<div class="tabs no-print">' +
@@ -5237,6 +5483,12 @@ V.reports = async function (ctx) {
   const dq = root.querySelector('[data-donor]'); if (dq) dq.oninput = U.debounce(() => { R.donor = dq.value; rerender(); }, 280);
   const mq = root.querySelector('[data-mut]'); if (mq) mq.oninput = U.debounce(() => { R.mutakif = mq.value; rerender(); }, 280);
   root.querySelector('[data-print]').onclick = () => window.print();
+  const waBtn = root.querySelector('[data-wa]');
+  if (waBtn) waBtn.onclick = () => {
+    const text = waSummary(data, period);
+    const url = 'https://wa.me/?text=' + encodeURIComponent(text);
+    global.open(url, '_blank');
+  };
   if (canExport) {
     root.querySelector('[data-excel]').onclick = () => exportReportExcel(data);
     root.querySelector('[data-csv]').onclick = () => exportReportCSV(data);
@@ -5553,7 +5805,7 @@ function currentRows(data) {
     return {
       title: 'تقرير زكاة الفطر — الأصناف',
       cols: [{ label: 'الصنف' }, { label: 'عدد البنود' }, { label: 'عدد الأفراد' }, { label: 'الإجمالي' }],
-      rows: Object.values(byType).sort((a, b) => b.amount - a.amount).map(t => [t.name, t.lines, t.people, U.toMajor(t.amount).toFixed(2)])
+      rows: Object.values(byType).sort((a, b) => b.amount - a.amount).map(t => [t.name, t.lines, t.people, U.money2(t.amount)])
     };
   }
   if (R.tab === 'funds') {
@@ -5561,7 +5813,7 @@ function currentRows(data) {
     return {
       title: 'تقرير الصناديق',
       cols: [{ label: 'الصندوق' }, { label: 'الحالة' }, { label: 'عدد التبرعات' }, { label: 'إجمالي التبرعات' }, { label: 'إجمالي المصروفات' }, { label: 'الرصيد' }],
-      rows: balances.map(b => [b.fund.name, b.fund.archived ? 'مؤرشف' : b.fund.active ? 'نشط' : 'موقوف', b.donationCount, U.toMajor(b.totalDonations).toFixed(2), U.toMajor(b.totalExpenses).toFixed(2), U.toMajor(b.balance).toFixed(2)])
+      rows: balances.map(b => [b.fund.name, b.fund.archived ? 'مؤرشف' : b.fund.active ? 'نشط' : 'موقوف', b.donationCount, U.money2(b.totalDonations), U.money2(b.totalExpenses), U.money2(b.balance)])
     };
   }
   if (R.tab === 'itikaf') {
@@ -5569,7 +5821,7 @@ function currentRows(data) {
     return {
       title: 'تقرير الاعتكاف — لكل معتكف',
       cols: [{ label: 'الرقم التعريفي' }, { label: 'الاسم' }, { label: 'عدد الدفعات' }, { label: 'إجمالي المدفوع' }],
-      rows: totals.map(t => [t.mutakif.code, t.mutakif.name, t.count, U.toMajor(t.total).toFixed(2)])
+      rows: totals.map(t => [t.mutakif.code, t.mutakif.name, t.count, U.money2(t.total)])
     };
   }
   const f = Q.fundsSummary(data, R.from, R.to), i = Q.itikafSummary(data, R.from, R.to);
@@ -5577,9 +5829,9 @@ function currentRows(data) {
     title: 'التقرير المالي العام',
     cols: [{ label: 'البيان' }, { label: 'حساب الصناديق' }, { label: 'حساب الاعتكاف' }],
     rows: [
-      ['الإيرادات', U.toMajor(f.totalDonations).toFixed(2), U.toMajor(i.totalPayments).toFixed(2)],
-      ['المصروفات', U.toMajor(f.totalExpenses).toFixed(2), U.toMajor(i.totalExpenses).toFixed(2)],
-      ['الرصيد', U.toMajor(f.balance).toFixed(2), U.toMajor(i.net).toFixed(2)]
+      ['الإيرادات', U.money2(f.totalDonations), U.money2(i.totalPayments)],
+      ['المصروفات', U.money2(f.totalExpenses), U.money2(i.totalExpenses)],
+      ['الرصيد', U.money2(f.balance), U.money2(i.net)]
     ]
   };
 }
@@ -5959,13 +6211,8 @@ V.settings = async function (ctx) {
     '<div>' +
     '<div class="card" style="margin-bottom:16px"><div class="card-h">' + icon('download', 'ic-sm') + '<h3>النسخ الاحتياطي</h3></div><div class="card-b">' +
       '<p class="small muted" style="margin-top:0">تصدير كل البيانات في ملف واحد يمكن استعادته لاحقًا على نفس الجهاز أو جهاز آخر.</p>' +
-      '<div class="row"><button class="btn primary" data-backup>' + icon('download', 'ic-sm') + ' تصدير نسخة احتياطية</button>' +
-      (isRemote
-        ? '<button class="btn" disabled title="غير متاح على النسخة السحابية">' + icon('refresh', 'ic-sm') + ' استعادة نسخة</button>'
-        : '<label class="btn" style="cursor:pointer">' + icon('refresh', 'ic-sm') + ' استعادة نسخة<input type="file" accept="application/json,.json" data-restore hidden></label>') + '</div>' +
-      '<div class="small muted" style="margin-top:10px">' + (isRemote
-        ? 'التصدير شغال ويحمّل كل البيانات في ملف واحد. الاستعادة على النسخة السحابية متوقفة لحد ما تتأكد طريقة آمنة لإرجاع البيانات.'
-        : 'آخر نسخة: تُنشئها أنت عند الحاجة. يُنصح بنسخة أسبوعية.') + '</div>' +
+      '<div class="row"><button class="btn primary" data-backup>' + icon('download', 'ic-sm') + ' تصدير نسخة احتياطية</button></div>' +
+      '<div class="small muted" style="margin-top:10px">النسخة بتتحفظ في ملف واحد على جهازك — للقراءة والأرشفة. يُنصح بنسخة أسبوعية.</div>' +
     '</div></div>' +
     '<div class="card" style="margin-bottom:16px"><div class="card-h">' + icon('reports', 'ic-sm') + '<h3>حالة النظام</h3></div><div class="card-b">' +
       '<dl class="dl">' +
@@ -6069,28 +6316,12 @@ V.settings = async function (ctx) {
       rerender();
     } catch (e) { UI.toast(e.message, 'err'); }
   };
-  root.querySelector('[data-backup]').onclick = async () => {
+  const bkBtn = root.querySelector('[data-backup]');
+  if (bkBtn) bkBtn.onclick = async () => {
     const snap = await global.DB.exportAll();
     snap.__meta = { app: 'masjid-accounting', version: 1, exported_at: U.nowISO(), mosque: Settings.get('mosque_name') };
     U.download('masjid-backup-' + U.today() + '.json', JSON.stringify(snap, null, 2), 'application/json');
     UI.toast('تم تصدير النسخة الاحتياطية');
-  };
-  const restoreInput = root.querySelector('[data-restore]');
-  if (restoreInput) restoreInput.onchange = async () => {
-    const file = restoreInput.files[0];
-    if (!file) return;
-    if (global.DB.remote) { UI.toast('الاستعادة غير متاحة على النسخة السحابية', 'err'); return; }
-    const text = await file.text();
-    let snap;
-    try { snap = JSON.parse(text); } catch (e) { UI.toast('الملف غير صالح', 'err'); return; }
-    const ok = await UI.confirmDialog({ title: 'استعادة نسخة احتياطية', message: 'سيتم استبدال كل البيانات الحالية بمحتوى النسخة.', detail: 'الملف: ' + file.name, yes: 'استعادة', danger: true });
-    if (!ok) return;
-    try {
-      await global.DB.replaceAll(snap);
-      await Settings.load();
-      await global.Audit.log('import', 'system', null, null, { file: file.name });
-      UI.toast('تمت الاستعادة'); global.App.renderShell(); rerender();
-    } catch (e) { UI.toast('فشلت الاستعادة: ' + e.message, 'err'); }
   };
   root.querySelector('[data-demo]') && (root.querySelector('[data-demo]').onclick = async () => {
     if (global.DB.remote) { UI.toast('البيانات التجريبية متاحة على النسخة المحلية فقط', 'err'); return; }
@@ -6248,9 +6479,10 @@ const App = {
       await Settings.load();
       global.Theme.apply();
       if (s) {
-        const profile = await this._loadProfile(s.user && s.user.id);
-        if (profile && profile.active !== false) { Session.set(profile); this._cacheProfile(profile); if (global.Q && Q.invalidate) Q.invalidate(); this._saveSession(profile.id); return this.renderShell(); }
-        if (profile && profile.active === false) await global.SupabaseAuth.signOut(s);
+        let profile = null;
+        try { profile = await this._loadProfile(s.user && s.user.id); } catch (e) { profile = null; }
+        if (profile && !profile.__missing) { Session.set(profile); this._cacheProfile(profile); if (global.Q && Q.invalidate) Q.invalidate(); this._saveSession(profile.id); return this.renderShell(); }
+        if (profile && profile.__missing) { Session.clear(); this._clearSession(); try { await global.SupabaseAuth.signOut(s); } catch (e) { } }
       }
       return this.renderLogin();
     }
@@ -6269,15 +6501,14 @@ const App = {
     this.renderLogin();
   },
 
+  // بترجع null لو الشبكة وقعت (نكمل بالكاش)، أو {__missing:true} لو الحساب مش موجود/موقوف
   async _loadProfile(id) {
-    if (!id) return null;
-    try {
-      const rows = await global.DB.all('users');
-      const u = rows.find(x => x.id === id);
-      if (!u) return null;
-      if (u.active === false) { Session.clear(); UI.toast('هذا الحساب موقوف. راجع المدير الرئيسي.', 'err'); return null; }
-      return u;
-    } catch (e) { console.error(e); return null; }
+    if (!id) return { __missing: true };
+    const rows = await global.DB.all('users'); // بترمي لو الشبكة وقعت
+    const u = rows.find(x => x.id === id);
+    if (!u) return { __missing: true };
+    if (u.active === false) { UI.toast('هذا الحساب موقوف. راجع المدير الرئيسي.', 'err'); return { __missing: true }; }
+    return u;
   },
 
   /* ---------- كاش الملف الوظيفي: عشان الفوتر يظهر فورًا ---------- */
@@ -6308,9 +6539,15 @@ const App = {
     } catch (e) { }
     const mosqueAfter = global.Settings.get('mosque_name') || '';
     let fresh = null;
-    try { fresh = await this._loadProfile(s.user && s.user.id); } catch (e) { }
-    if (!fresh) return; // الشبكة وقعت: نكمل بالكاش زي ما هو
-    if (fresh.active === false) { await global.SupabaseAuth.signOut(s); Session.clear(); this._clearSession(); return this.renderLogin(); }
+    try { fresh = await this._loadProfile(s.user && s.user.id); } catch (e) { return; } // الشبكة وقعت: نكمل بالكاش زي ما هو
+    if (!fresh) return;
+    if (fresh.__missing) {
+      // الحساب اتمسح أو اتحظر: نخرجه فورًا بدل ما يشوف شاشات فاضية
+      Session.clear(); this._clearSession();
+      try { await global.SupabaseAuth.signOut(s); } catch (e) { }
+      UI.toast('هذا الحساب لم يعد متاحًا. سجّل الدخول بحساب آخر.', 'err');
+      return this.renderLogin();
+    }
     const changed = ['name', 'role', 'is_owner', 'username', 'email'].some(k => (fresh[k] || '') !== (cached[k] || ''))
       || JSON.stringify(fresh.permissions || {}) !== JSON.stringify(cached.permissions || {})
       || mosqueAfter !== mosqueBefore;
@@ -6482,21 +6719,64 @@ const App = {
     };
   },
 
-  /* رابط إعادة التعيين الراجع من البريد: #access_token=...&type=recovery */
+  /* رابط إعادة التعيين الراجع من البريد:
+     - الطريقة القديمة: #access_token=...&type=recovery
+     - الطريقة الجديدة: ?token_hash=...&type=recovery
+     - أو خطأ من سوبابيز: ?error=access_denied&error_code=otp_expired */
   _recoveryParams() {
-    const h = (location.hash || '').replace(/^#/, '');
-    if (h.indexOf('access_token=') < 0) return null;
-    const q = {};
-    h.split('&').forEach(kv => {
-      const i = kv.indexOf('=');
-      if (i > 0) q[decodeURIComponent(kv.slice(0, i))] = decodeURIComponent(kv.slice(i + 1));
-    });
-    if (q.type !== 'recovery' || !q.access_token) return null;
-    return q;
+    const readParams = (s) => {
+      const q = {};
+      String(s || '').replace(/^[?#]/, '').split('&').forEach(kv => {
+        const i = kv.indexOf('=');
+        if (i > 0) {
+          try { q[decodeURIComponent(kv.slice(0, i))] = decodeURIComponent(kv.slice(i + 1).replace(/\+/g, ' ')); } catch (e) { }
+        }
+      });
+      return q;
+    };
+    const p = Object.assign({}, readParams(location.search), readParams(location.hash));
+    if (p.error || p.error_code) return { error: p.error_code || p.error || 'link_error', error_description: p.error_description || '' };
+    if (p.type !== 'recovery') return null;
+    if (p.access_token) return { access_token: p.access_token, refresh_token: p.refresh_token || '', email: p.email || '' };
+    if (p.token_hash) return { token_hash: p.token_hash, email: p.email || '' };
+    return null;
+  },
+  /* شاشة رابط منتهي/غير صالح — بدل ما المستخدم يشوف صفحة فاضية أو 404 */
+  renderRecoveryError(msg) {
+    const app = document.getElementById('app');
+    app.innerHTML = '<div class="login-wrap"><div class="login-card">' +
+      '<div class="login-logo">' + global.Theme.logoOrIcon('mosque', 'ic-lg') + '</div>' +
+      '<h1>الرابط غير صالح</h1>' +
+      '<div class="alert warn" style="margin-top:14px">' + icon('alert') +
+      '<div>' + esc(msg || 'الرابط منتهي أو تم استخدامه من قبل.') + '</div></div>' +
+      '<button class="btn primary wide" style="margin-top:14px" data-new-link>اطلب رابطًا جديدًا</button>' +
+      '<div class="row" style="justify-content:center;margin-top:10px"><button class="btn sm" data-cancel>رجوع لتسجيل الدخول</button></div>' +
+      '</div></div>';
+    app.querySelector('[data-cancel]').onclick = () => { try { history.replaceState(null, '', location.pathname); } catch (e) { } this.renderLogin(); };
+    app.querySelector('[data-new-link]').onclick = () => {
+      try { history.replaceState(null, '', location.pathname); } catch (e) { }
+      this.renderLogin();
+      this.forgotDialog('');
+    };
   },
 
   renderRecovery(q) {
     const app = document.getElementById('app');
+    if (q && q.error) {
+      return this.renderRecoveryError('الرابط منتهي أو تم استخدامه من قبل — اطلب رابطًا جديدًا.');
+    }
+    if (q && q.token_hash) {
+      app.innerHTML = '<div class="login-wrap"><div class="login-card">' +
+        '<div class="login-logo">' + global.Theme.logoOrIcon('mosque', 'ic-lg') + '</div>' +
+        '<h1>جارٍ التحقق من الرابط…</h1>' +
+        '<div class="sub">لحظات ويظهر نموذج كلمة المرور الجديدة</div>' +
+        '</div></div>';
+      global.SupabaseAuth.verifyRecovery(q.token_hash).then(d => {
+        const email = (d.user && d.user.email) || q.email || '';
+        this.renderRecovery({ access_token: d.access_token, refresh_token: d.refresh_token || '', email: email });
+      }).catch(e => this.renderRecoveryError(e.message));
+      return;
+    }
     app.innerHTML = '<div class="login-wrap"><div class="login-card">' +
       '<div class="login-logo">' + global.Theme.logoOrIcon('mosque', 'ic-lg') + '</div>' +
       '<h1>تعيين كلمة مرور جديدة</h1>' +

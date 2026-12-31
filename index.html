@@ -988,11 +988,25 @@ const SupabaseAuth = {
       headers: { 'apikey': this.cfg.anonKey, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         email: String(email || '').trim(),
-        redirect_to: global.location.origin + global.location.pathname
+        redirect_to: this.redirectTo()
       })
     });
+    if (res.status === 429) throw new Error('طلبات كثيرة — انتظر دقيقة ثم أعد المحاولة');
     if (res.status >= 500) throw new Error('تعذر إرسال رابط الاسترجاع الآن — جرّب بعد قليل');
     return true;
+  },
+  /* عنوان الصفحة نفسه بصيغة موحّدة (ينتهي بـ /) — لازم يكون مضافًا في Redirect URLs في Supabase */
+  redirectTo() {
+    try {
+      const base = global.location.origin + global.location.pathname.replace(/[^/]*$/, '');
+      return base.replace(/\/?$/, '/');
+    } catch (e) { return global.location.origin + '/'; }
+  },
+  /* تبادل token_hash (روابط البريد الجديدة) بجلسة قابلة لاستخدامها في تعيين كلمة المرور */
+  async verifyRecovery(tokenHash) {
+    const d = await this._post('verify', { type: 'recovery', token_hash: String(tokenHash || '') });
+    if (!d || !d.access_token) throw new Error('الرابط منتهي أو غير صالح — اطلب رابطًا جديدًا');
+    return d;
   },
   async setPasswordWithToken(accessToken, newPassword) {
     const res = await fetch(this.cfg.url.replace(/\/$/, '') + '/auth/v1/user', {
@@ -5146,6 +5160,7 @@ function buildSheets(data, extras) {
 
 V.backup = async function (ctx) {
   const data = await DB.exportAll();
+  const isOwner = !!(Session.user && Session.user.is_owner);
   const counts = Object.keys(data).map(k => ({ table: k, n: (data[k] || []).length })).filter(x => x.n >= 0);
   const lastAudit = (data.audit_log || []).length;
 
@@ -5161,7 +5176,14 @@ V.backup = async function (ctx) {
         ],
         rows: counts, emptyText: 'مفيش بيانات'
       }) + '</div>' +
-    '<div class="small muted" style="margin-top:10px">سجل النشاطات بيتم تصدير آخر ' + U.fmtInt(Math.min(lastAudit, 5000)) + ' سجل.</div>';
+    '<div class="small muted" style="margin-top:10px">سجل النشاطات بيتم تصدير آخر ' + U.fmtInt(Math.min(lastAudit, 5000)) + ' سجل.</div>' +
+    (isOwner ? (
+      '<div class="card" style="margin-top:16px"><div class="card-h">' + icon('refresh', 'ic-sm') + '<h3>استعادة نسخة احتياطية (JSON)</h3><span class="hint" style="margin-inline-start:auto">للمدير الرئيسي فقط</span></div><div class="card-b">' +
+        '<div class="alert warn">' + icon('alert') + '<div><b>الاستعادة تستبدل البيانات الحالية بالكامل.</b> قبل التنفيذ بينزل ملف نسخة من الوضع الحالي تلقائيًا، ولازم تأكد بكلمة «استعادة». متاح للمدير الرئيسي فقط، وكل عملية تتسجل في سجل النشاطات.</div></div>' +
+        '<div class="row" style="margin-top:12px"><input type="file" id="rs-file" accept=".json,application/json" style="flex:1"></div>' +
+        '<div id="rs-report" style="margin-top:12px"></div>' +
+      '</div></div>'
+    ) : '');
   ctx.set(html);
   const btn = ctx.root.querySelector('[data-backup]');
   btn.onclick = () => {
@@ -5171,7 +5193,171 @@ V.backup = async function (ctx) {
       UI.toast('تم تنزيل النسخة الاحتياطية (' + sheets.length + ' ورقة)');
     } catch (e) { UI.toast('تعذّر إنشاء الملف: ' + e.message, 'err'); }
   };
+
+  /* ----------------------------- الاستعادة ----------------------------- */
+  const fileEl = ctx.root.querySelector('#rs-file');
+  const reportEl = ctx.root.querySelector('#rs-report');
+  let pending = null;
+  if (fileEl && reportEl) {
+    fileEl.onchange = async () => {
+      pending = null;
+      const f = fileEl.files && fileEl.files[0];
+      if (!f) return;
+      reportEl.innerHTML = '<div class="small muted">جارٍ فحص الملف…</div>';
+      let obj = null;
+      try { obj = JSON.parse(await readFileText(f)); }
+      catch (e) { reportEl.innerHTML = '<div class="alert err">' + icon('alert') + '<div>الملف تالف أو ليس JSON صالحًا.</div></div>'; return; }
+      const res = validateBackup(obj);
+      if (!res.ok) {
+        reportEl.innerHTML = '<div class="alert err">' + icon('alert') + '<div><b>الملف غير صالح للاستعادة:</b><ul style="margin:6px 18px 0;padding:0">' +
+          res.errors.map(e => '<li>' + esc(e) + '</li>').join('') + '</ul></div></div>';
+        return;
+      }
+      pending = obj;
+      const rows = RESTORE_TABLES.map(t => ({
+        table: t, n: res.counts[t] || 0, cur: (data[t] || []).length
+      })).filter(x => x.n || x.cur);
+      reportEl.innerHTML = '<div class="alert ok">' + icon('check') + '<div><b>الملف سليم ومتوافق.</b> راجع الملخص قبل التنفيذ:</div></div>' +
+        UI.table({
+          columns: [
+            { key: 'table', label: 'الجدول', render: r => '<b>' + esc(TABLE_LABEL[r.table] || r.table) + '</b>' },
+            { key: 'n', label: 'في الملف', cls: 'num', render: r => U.fmtInt(r.n) },
+            { key: 'cur', label: 'الحالي', cls: 'num', render: r => U.fmtInt(r.cur) }
+          ],
+          rows: rows, emptyText: 'مفيش بيانات'
+        }) +
+        '<div class="small muted" style="margin-top:8px">إجمالي التبرعات في الملف: ' + U.fmtInt(Math.round(res.totals.donations / 100)) + ' جنيه — مصروفات الصناديق: ' + U.fmtInt(Math.round(res.totals.fundExpenses / 100)) + ' جنيه</div>' +
+        (res.warnings.length ? '<div class="small muted" style="margin-top:6px">' + res.warnings.map(w => esc(w)).join('<br>') + '</div>' : '') +
+        '<div class="row" style="margin-top:12px"><button class="btn danger" data-do-restore>' + icon('refresh', 'ic-sm') + ' بدء الاستعادة</button></div>';
+      const go = reportEl.querySelector('[data-do-restore]');
+      go.onclick = async () => {
+        go.disabled = true;
+        try {
+          const word = await UI.promptDialog({ title: 'تأكيد الاستعادة', label: 'اكتب كلمة «استعادة» للتأكيد', ok: 'تنفيذ الاستعادة', required: true });
+          if (word !== 'استعادة') { UI.toast('تم إلغاء الاستعادة', 'warn'); go.disabled = false; return; }
+          if (!(Session.user && Session.user.is_owner)) throw new Error('الاستعادة للمدير الرئيسي فقط');
+          UI.toast('جارٍ حفظ نسخة من الوضع الحالي قبل الاستعادة…');
+          const safety = await DB.exportAll();
+          safety.__meta = { app: BACKUP_APP, version: BACKUP_VERSION, exported_at: U.nowISO(), mosque: Settings.get('mosque_name'), kind: 'pre-restore' };
+          U.download('masjid-before-restore-' + U.today() + '-' + Date.now() + '.json', JSON.stringify(safety, null, 2), 'application/json');
+          const payload = restorePayload(pending);
+          if (DB.remote) {
+            await DB.adapter.rpc('app_restore_backup', { p_payload: payload });
+          } else {
+            await DB.replaceAll(payload);
+            await global.Audit.log('import', 'system', null, null, { source: 'json', tables: Object.keys(payload).length }, 'استعادة نسخة احتياطية');
+          }
+          UI.toast('تمت الاستعادة بنجاح — جارٍ إعادة التحميل');
+          setTimeout(() => { try { global.App.boot(); } catch (e) { global.location.reload(); } }, 900);
+        } catch (e) {
+          UI.toast('تعذّرت الاستعادة: ' + e.message, 'err');
+          go.disabled = false;
+        }
+      };
+    };
+  }
 };
+
+/* =========================================================================
+   استعادة نسخة احتياطية من ملف JSON
+   - التحقق من البنية والتوافق قبل أي تعديل
+   - ملخص واضح + تأكيد صريح من المدير الرئيسي
+   - نسخة أمان تلقائية من الوضع الحالي قبل التنفيذ
+   ========================================================================= */
+const BACKUP_VERSION = 1;
+const BACKUP_APP = 'masjid-accounting';
+/* الجداول الأساسية اللي لازم تكون في أي ملف نسخة صالحة */
+const RESTORE_TABLES = ['users', 'settings_kv', 'funds', 'fund_categories', 'donations', 'donation_items',
+  'donation_item_types', 'fund_expenses', 'itikaf_categories', 'itikaf_expenses', 'mutakifeen',
+  'mutakif_payments', 'cash_counts', 'cash_count_lines'];
+/* العلاقات اللي لازم تتحقق قبل الاستعادة */
+const RESTORE_FKS = [
+  ['donations', 'fund_id', 'funds'],
+  ['donation_items', 'donation_id', 'donations'],
+  ['donation_items', 'item_type_id', 'donation_item_types'],
+  ['fund_expenses', 'fund_id', 'funds'],
+  ['fund_expenses', 'category_id', 'fund_categories'],
+  ['itikaf_expenses', 'category_id', 'itikaf_categories'],
+  ['mutakif_payments', 'mutakif_id', 'mutakifeen'],
+  ['cash_count_lines', 'count_id', 'cash_counts'],
+  ['cash_count_lines', 'fund_id', 'funds']
+];
+const MONEY_FIELDS = { donations: ['amount'], fund_expenses: ['amount'], mutakif_payments: ['amount'],
+  itikaf_expenses: ['amount'], donation_items: ['amount'], cash_counts: [], cash_count_lines: ['book_amount', 'actual_amount'] };
+
+/* التحقق الكامل — دالة نقية ترجع ملخص أو أخطاء بدون أي تعديل في البيانات */
+function validateBackup(obj) {
+  const errors = [], warnings = [], counts = {}, totals = {};
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    return { ok: false, errors: ['الملف ليس نسخة احتياطية صالحة (JSON غير متوقع).'], warnings, counts, totals };
+  }
+  const meta = obj.__meta || null;
+  if (!meta || meta.app !== BACKUP_APP) {
+    errors.push('الملف مش من نظام حسابات المسجد (علامة النظام غير موجودة).');
+  } else {
+    const v = Number(meta.version);
+    if (!isFinite(v) || v < 1) errors.push('رقم إصدار الملف غير مقروء.');
+    else if (v > BACKUP_VERSION) errors.push('الملف من إصدار أحدث (' + v + ') من إصدار النظام الحالي (' + BACKUP_VERSION + ').');
+  }
+  RESTORE_TABLES.forEach(t => {
+    const rows = obj[t];
+    if (!Array.isArray(rows)) { errors.push('الجدول «' + (TABLE_LABEL[t] || t) + '» غير موجود في الملف أو ليس قائمة.'); return; }
+    counts[t] = rows.length;
+    const seen = Object.create(null);
+    rows.forEach((r, i) => {
+      if (!r || typeof r !== 'object' || Array.isArray(r)) { errors.push('صف غير صالح في «' + (TABLE_LABEL[t] || t) + '» رقم ' + (i + 1)); return; }
+      if (!r.id || typeof r.id !== 'string') errors.push('صف بدون معرّف في «' + (TABLE_LABEL[t] || t) + '» رقم ' + (i + 1));
+      else if (seen[r.id]) errors.push('معرّف مكرر في «' + (TABLE_LABEL[t] || t) + '»: ' + r.id);
+      else seen[r.id] = true;
+      (MONEY_FIELDS[t] || []).forEach(f => {
+        if (r[f] !== undefined && r[f] !== null && typeof r[f] !== 'number') {
+          errors.push('قيمة غير رقمية في «' + (TABLE_LABEL[t] || t) + '» الحقل ' + f);
+        }
+      });
+    });
+  });
+  if (errors.length) return { ok: false, errors: errors.slice(0, 25), warnings, counts, totals };
+  /* العلاقات */
+  const ids = {};
+  RESTORE_TABLES.forEach(t => { ids[t] = new Set((obj[t] || []).map(r => r.id)); });
+  RESTORE_FKS.forEach(([t, col, ref]) => {
+    (obj[t] || []).forEach(r => {
+      const v = r[col];
+      if (v === null || v === undefined || v === '') return;
+      if (!ids[ref].has(v)) errors.push('مرجع مفقود: «' + (TABLE_LABEL[t] || t) + '» يشير إلى ' + (TABLE_LABEL[ref] || ref) + ' غير موجود (' + v + ')');
+    });
+  });
+  /* لازم يوجد مدير رئيسي واحد على الأقل وإلا النظام هيتقفل */
+  const owners = (obj.users || []).filter(u => u && u.is_owner && u.active !== false);
+  if (!owners.length) errors.push('الملف لا يحتوي على مدير رئيسي نشط — الاستعادة هتقفل النظام.');
+  /* الإجماليات للملخص */
+  totals.donations = U.sum(obj.donations || [], d => Number(d.amount) || 0);
+  totals.fundExpenses = U.sum(obj.fund_expenses || [], d => Number(d.amount) || 0);
+  totals.itikafPayments = U.sum(obj.mutakif_payments || [], d => Number(d.amount) || 0);
+  totals.itikafExpenses = U.sum(obj.itikaf_expenses || [], d => Number(d.amount) || 0);
+  if (!obj.audit_log) warnings.push('سجل النشاطات غير موجود في الملف — الاستعادة هتسيب سجل النشاطات الحالي زي ما هو.');
+  if (meta && meta.exported_at) warnings.push('تاريخ تصدير الملف: ' + String(meta.exported_at).replace('T', ' ').slice(0, 16));
+  return { ok: errors.length === 0, errors: errors.slice(0, 25), warnings, counts, totals };
+}
+
+/* تنقية الحمولة: الجداول المعروفة فقط، وبدون الجداول الداخلية */
+function restorePayload(obj) {
+  const out = {};
+  RESTORE_TABLES.forEach(t => { out[t] = (obj[t] || []).map(r => Object.assign({}, r)); });
+  if (Array.isArray(obj.audit_log)) out.audit_log = obj.audit_log.map(r => Object.assign({}, r));
+  return out;
+}
+
+function readFileText(file) {
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onload = () => resolve(String(fr.result || ''));
+    fr.onerror = () => reject(new Error('تعذّر قراءة الملف'));
+    fr.readAsText(file);
+  });
+}
+
+global.BackupValidate = validateBackup;
 
 global.buildBackupSheets = buildSheets;
 })(window);
@@ -6130,7 +6316,8 @@ V.settings = async function (ctx) {
       rerender();
     } catch (e) { UI.toast(e.message, 'err'); }
   };
-  root.querySelector('[data-backup]').onclick = async () => {
+  const bkBtn = root.querySelector('[data-backup]');
+  if (bkBtn) bkBtn.onclick = async () => {
     const snap = await global.DB.exportAll();
     snap.__meta = { app: 'masjid-accounting', version: 1, exported_at: U.nowISO(), mosque: Settings.get('mosque_name') };
     U.download('masjid-backup-' + U.today() + '.json', JSON.stringify(snap, null, 2), 'application/json');
@@ -6292,9 +6479,10 @@ const App = {
       await Settings.load();
       global.Theme.apply();
       if (s) {
-        const profile = await this._loadProfile(s.user && s.user.id);
-        if (profile && profile.active !== false) { Session.set(profile); this._cacheProfile(profile); if (global.Q && Q.invalidate) Q.invalidate(); this._saveSession(profile.id); return this.renderShell(); }
-        if (profile && profile.active === false) await global.SupabaseAuth.signOut(s);
+        let profile = null;
+        try { profile = await this._loadProfile(s.user && s.user.id); } catch (e) { profile = null; }
+        if (profile && !profile.__missing) { Session.set(profile); this._cacheProfile(profile); if (global.Q && Q.invalidate) Q.invalidate(); this._saveSession(profile.id); return this.renderShell(); }
+        if (profile && profile.__missing) { Session.clear(); this._clearSession(); try { await global.SupabaseAuth.signOut(s); } catch (e) { } }
       }
       return this.renderLogin();
     }
@@ -6313,15 +6501,14 @@ const App = {
     this.renderLogin();
   },
 
+  // بترجع null لو الشبكة وقعت (نكمل بالكاش)، أو {__missing:true} لو الحساب مش موجود/موقوف
   async _loadProfile(id) {
-    if (!id) return null;
-    try {
-      const rows = await global.DB.all('users');
-      const u = rows.find(x => x.id === id);
-      if (!u) return null;
-      if (u.active === false) { Session.clear(); UI.toast('هذا الحساب موقوف. راجع المدير الرئيسي.', 'err'); return null; }
-      return u;
-    } catch (e) { console.error(e); return null; }
+    if (!id) return { __missing: true };
+    const rows = await global.DB.all('users'); // بترمي لو الشبكة وقعت
+    const u = rows.find(x => x.id === id);
+    if (!u) return { __missing: true };
+    if (u.active === false) { UI.toast('هذا الحساب موقوف. راجع المدير الرئيسي.', 'err'); return { __missing: true }; }
+    return u;
   },
 
   /* ---------- كاش الملف الوظيفي: عشان الفوتر يظهر فورًا ---------- */
@@ -6352,9 +6539,15 @@ const App = {
     } catch (e) { }
     const mosqueAfter = global.Settings.get('mosque_name') || '';
     let fresh = null;
-    try { fresh = await this._loadProfile(s.user && s.user.id); } catch (e) { }
-    if (!fresh) return; // الشبكة وقعت: نكمل بالكاش زي ما هو
-    if (fresh.active === false) { await global.SupabaseAuth.signOut(s); Session.clear(); this._clearSession(); return this.renderLogin(); }
+    try { fresh = await this._loadProfile(s.user && s.user.id); } catch (e) { return; } // الشبكة وقعت: نكمل بالكاش زي ما هو
+    if (!fresh) return;
+    if (fresh.__missing) {
+      // الحساب اتمسح أو اتحظر: نخرجه فورًا بدل ما يشوف شاشات فاضية
+      Session.clear(); this._clearSession();
+      try { await global.SupabaseAuth.signOut(s); } catch (e) { }
+      UI.toast('هذا الحساب لم يعد متاحًا. سجّل الدخول بحساب آخر.', 'err');
+      return this.renderLogin();
+    }
     const changed = ['name', 'role', 'is_owner', 'username', 'email'].some(k => (fresh[k] || '') !== (cached[k] || ''))
       || JSON.stringify(fresh.permissions || {}) !== JSON.stringify(cached.permissions || {})
       || mosqueAfter !== mosqueBefore;
@@ -6526,21 +6719,64 @@ const App = {
     };
   },
 
-  /* رابط إعادة التعيين الراجع من البريد: #access_token=...&type=recovery */
+  /* رابط إعادة التعيين الراجع من البريد:
+     - الطريقة القديمة: #access_token=...&type=recovery
+     - الطريقة الجديدة: ?token_hash=...&type=recovery
+     - أو خطأ من سوبابيز: ?error=access_denied&error_code=otp_expired */
   _recoveryParams() {
-    const h = (location.hash || '').replace(/^#/, '');
-    if (h.indexOf('access_token=') < 0) return null;
-    const q = {};
-    h.split('&').forEach(kv => {
-      const i = kv.indexOf('=');
-      if (i > 0) q[decodeURIComponent(kv.slice(0, i))] = decodeURIComponent(kv.slice(i + 1));
-    });
-    if (q.type !== 'recovery' || !q.access_token) return null;
-    return q;
+    const readParams = (s) => {
+      const q = {};
+      String(s || '').replace(/^[?#]/, '').split('&').forEach(kv => {
+        const i = kv.indexOf('=');
+        if (i > 0) {
+          try { q[decodeURIComponent(kv.slice(0, i))] = decodeURIComponent(kv.slice(i + 1).replace(/\+/g, ' ')); } catch (e) { }
+        }
+      });
+      return q;
+    };
+    const p = Object.assign({}, readParams(location.search), readParams(location.hash));
+    if (p.error || p.error_code) return { error: p.error_code || p.error || 'link_error', error_description: p.error_description || '' };
+    if (p.type !== 'recovery') return null;
+    if (p.access_token) return { access_token: p.access_token, refresh_token: p.refresh_token || '', email: p.email || '' };
+    if (p.token_hash) return { token_hash: p.token_hash, email: p.email || '' };
+    return null;
+  },
+  /* شاشة رابط منتهي/غير صالح — بدل ما المستخدم يشوف صفحة فاضية أو 404 */
+  renderRecoveryError(msg) {
+    const app = document.getElementById('app');
+    app.innerHTML = '<div class="login-wrap"><div class="login-card">' +
+      '<div class="login-logo">' + global.Theme.logoOrIcon('mosque', 'ic-lg') + '</div>' +
+      '<h1>الرابط غير صالح</h1>' +
+      '<div class="alert warn" style="margin-top:14px">' + icon('alert') +
+      '<div>' + esc(msg || 'الرابط منتهي أو تم استخدامه من قبل.') + '</div></div>' +
+      '<button class="btn primary wide" style="margin-top:14px" data-new-link>اطلب رابطًا جديدًا</button>' +
+      '<div class="row" style="justify-content:center;margin-top:10px"><button class="btn sm" data-cancel>رجوع لتسجيل الدخول</button></div>' +
+      '</div></div>';
+    app.querySelector('[data-cancel]').onclick = () => { try { history.replaceState(null, '', location.pathname); } catch (e) { } this.renderLogin(); };
+    app.querySelector('[data-new-link]').onclick = () => {
+      try { history.replaceState(null, '', location.pathname); } catch (e) { }
+      this.renderLogin();
+      this.forgotDialog('');
+    };
   },
 
   renderRecovery(q) {
     const app = document.getElementById('app');
+    if (q && q.error) {
+      return this.renderRecoveryError('الرابط منتهي أو تم استخدامه من قبل — اطلب رابطًا جديدًا.');
+    }
+    if (q && q.token_hash) {
+      app.innerHTML = '<div class="login-wrap"><div class="login-card">' +
+        '<div class="login-logo">' + global.Theme.logoOrIcon('mosque', 'ic-lg') + '</div>' +
+        '<h1>جارٍ التحقق من الرابط…</h1>' +
+        '<div class="sub">لحظات ويظهر نموذج كلمة المرور الجديدة</div>' +
+        '</div></div>';
+      global.SupabaseAuth.verifyRecovery(q.token_hash).then(d => {
+        const email = (d.user && d.user.email) || q.email || '';
+        this.renderRecovery({ access_token: d.access_token, refresh_token: d.refresh_token || '', email: email });
+      }).catch(e => this.renderRecoveryError(e.message));
+      return;
+    }
     app.innerHTML = '<div class="login-wrap"><div class="login-card">' +
       '<div class="login-logo">' + global.Theme.logoOrIcon('mosque', 'ic-lg') + '</div>' +
       '<h1>تعيين كلمة مرور جديدة</h1>' +
