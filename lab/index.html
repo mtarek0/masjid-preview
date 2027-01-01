@@ -5207,7 +5207,7 @@ V.backup = async function (ctx) {
       let obj = null;
       try { obj = JSON.parse(await readFileText(f)); }
       catch (e) { reportEl.innerHTML = '<div class="alert err">' + icon('alert') + '<div>الملف تالف أو ليس JSON صالحًا.</div></div>'; return; }
-      const res = validateBackup(obj);
+      const res = validateBackup(obj, Session.user && Session.user.id);
       if (!res.ok) {
         reportEl.innerHTML = '<div class="alert err">' + icon('alert') + '<div><b>الملف غير صالح للاستعادة:</b><ul style="margin:6px 18px 0;padding:0">' +
           res.errors.map(e => '<li>' + esc(e) + '</li>').join('') + '</ul></div></div>';
@@ -5286,7 +5286,7 @@ const MONEY_FIELDS = { donations: ['amount'], fund_expenses: ['amount'], mutakif
   itikaf_expenses: ['amount'], donation_items: ['amount'], cash_counts: [], cash_count_lines: ['book_amount', 'actual_amount'] };
 
 /* التحقق الكامل — دالة نقية ترجع ملخص أو أخطاء بدون أي تعديل في البيانات */
-function validateBackup(obj) {
+function validateBackup(obj, currentUserId) {
   const errors = [], warnings = [], counts = {}, totals = {};
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
     return { ok: false, errors: ['الملف ليس نسخة احتياطية صالحة (JSON غير متوقع).'], warnings, counts, totals };
@@ -5336,6 +5336,9 @@ function validateBackup(obj) {
   totals.itikafPayments = U.sum(obj.mutakif_payments || [], d => Number(d.amount) || 0);
   totals.itikafExpenses = U.sum(obj.itikaf_expenses || [], d => Number(d.amount) || 0);
   if (!obj.audit_log) warnings.push('سجل النشاطات غير موجود في الملف — الاستعادة هتسيب سجل النشاطات الحالي زي ما هو.');
+  if (currentUserId && !(obj.users || []).some(u => u && u.id === currentUserId)) {
+    warnings.push('حسابك الحالي مش موجود في الملف — بعد الاستعادة هتحتاج تسجل دخول بحساب موجود في الملف.');
+  }
   if (meta && meta.exported_at) warnings.push('تاريخ تصدير الملف: ' + String(meta.exported_at).replace('T', ' ').slice(0, 16));
   return { ok: errors.length === 0, errors: errors.slice(0, 25), warnings, counts, totals };
 }
@@ -6439,7 +6442,7 @@ const ROUTES = [
   { path: 'users', view: 'users', title: 'المستخدمون والصلاحيات', section: 'users', icon: 'users' },
   { path: 'audit', view: 'audit', title: 'سجل النشاطات', section: 'audit', icon: 'audit' },
   { path: 'settings', view: 'settings', title: 'الإعدادات', section: 'settings', icon: 'settings' },
-  { path: 'account', view: 'account', title: 'حسابي', section: null, icon: 'user', hidden: true }
+  { path: 'account', view: 'account', title: 'حسابي', section: null, icon: 'user', hidden: false }
 ];
 
 const App = {
@@ -6823,8 +6826,8 @@ const App = {
           '<div class="sb-sec">الحسابات</div>' +
           nav.filter(r => ['dashboard', 'donations', 'funds', 'counts', 'itikaf', 'reports'].indexOf(r.path) >= 0).map(r =>
             '<a class="sb-link" href="#/' + r.path + '" data-nav="' + r.path + '">' + icon(r.icon) + '<span>' + esc(r.title) + '</span></a>').join('') +
-          (nav.some(r => ['users', 'audit', 'settings', 'backup'].indexOf(r.path) >= 0) ? '<div class="sb-sec">الإدارة</div>' : '') +
-          nav.filter(r => ['users', 'audit', 'settings', 'backup'].indexOf(r.path) >= 0).map(r =>
+          (nav.some(r => ['users', 'audit', 'settings', 'backup', 'account'].indexOf(r.path) >= 0) ? '<div class="sb-sec">الإدارة</div>' : '') +
+          nav.filter(r => ['users', 'audit', 'settings', 'backup', 'account'].indexOf(r.path) >= 0).map(r =>
             '<a class="sb-link" href="#/' + r.path + '" data-nav="' + r.path + '">' + icon(r.icon) + '<span>' + esc(r.title) + '</span></a>').join('') +
         '</nav>' +
         '<div class="sb-foot"><div class="sb-user"><div class="av">' + esc((u.name || '?').slice(0, 1)) + '</div>' +
