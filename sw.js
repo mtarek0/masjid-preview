@@ -1,5 +1,5 @@
 /* sw.js — يخزّن هيكل التطبيق فقط، ولا يلمس أي طلب لـ Supabase */
-const CACHE = 'masjid-shell-v1';
+const CACHE = 'masjid-shell-v2';
 const SHELL = [
   './',
   './index.html',
